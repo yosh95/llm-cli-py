@@ -7,7 +7,7 @@ name = "llm-cli-py"
 version = "0.4.0"
 description = "Unified OpenAI-Compatible CLI for AI Agents (Python Edition)"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [
@@ -18,6 +18,7 @@ classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
 ]
@@ -42,7 +43,7 @@ llm-cli-py = "llm_cli_py.main:main"
 where = ["src"]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py311"
 line-length = 110
 
 [tool.ruff.lint]
@@ -52,7 +53,7 @@ select = ["E", "F", "I", "N", "W", "UP", "B", "SIM", "ARG", "C4", "EM", "PERF", 
 quote-style = "double"
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.11"
 files = ["src"]
 strict = true
 ignore_missing_imports = true

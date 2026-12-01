@@ -5,6 +5,8 @@
 A small command-line client for any OpenAI-compatible LLM API, with a built-in
 Python-execution tool.
 
+Requires **Python 3.11 or newer** (tested on 3.11, 3.12 and 3.13).
+
 ## Features
 
 - **OpenAI-compatible** — works with any provider exposing `/chat/completions`
