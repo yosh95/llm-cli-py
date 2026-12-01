@@ -9,12 +9,14 @@ turn, never as a turn of its own).
 from __future__ import annotations
 
 import json
+import shutil
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
 from llm_cli_py import project_file
 from llm_cli_py.models import Role
-from llm_cli_py.project_file import FILENAME, MAX_CHARS, find, load
+from llm_cli_py.project_file import FILENAME, MAX_CHARS
 from tests.conftest import completion, make_client
 
 SEND = "llm_cli_py.providers.llm_api.post_json"
@@ -33,7 +35,7 @@ def write(directory: Path, text: str = "Run make check.\n") -> Path:
 
 def test_finds_the_file_in_the_current_directory(tmp_path) -> None:
     path = write(tmp_path)
-    assert find(tmp_path) == path
+    assert project_file.find(tmp_path) == path
 
 
 def test_finds_the_file_in_a_parent_directory(tmp_path) -> None:
@@ -41,23 +43,43 @@ def test_finds_the_file_in_a_parent_directory(tmp_path) -> None:
     path = write(tmp_path)
     deep = tmp_path / "src" / "llm_cli_py"
     deep.mkdir(parents=True)
-    assert find(deep) == path
+    assert project_file.find(deep) == path
 
 
 def test_the_nearest_file_wins(tmp_path) -> None:
     """A closer file is the project you are in; the one above is not consulted."""
     write(tmp_path, "from the top\n")
     nearer = write(tmp_path / "sub", "from the subdirectory\n")
-    assert find(tmp_path / "sub") == nearer
+    assert project_file.find(tmp_path / "sub") == nearer
 
 
 def test_no_file_anywhere_is_none(tmp_path) -> None:
-    assert find(tmp_path) is None
+    assert project_file.find(tmp_path) is None
 
 
 def test_a_directory_named_like_the_file_is_not_the_file(tmp_path) -> None:
     (tmp_path / FILENAME).mkdir()
-    assert find(tmp_path) is None
+    assert project_file.find(tmp_path) is None
+
+
+def test_a_file_outside_the_temp_tree_is_not_found() -> None:
+    """A file above pytest's temp tree is not the test's project file.
+
+    ``find`` walks up to the filesystem root, which is what the CLI needs -- but
+    it also means an ``LLM_CLI.md`` left in ``/tmp`` by hand would be seen by
+    every test run from ``tmp_path`` that expects an empty directory. The shared
+    fixture reports such a hit as no hit; this puts a file outside the temp tree
+    explicitly, so the isolation is checked rather than assumed.
+    """
+    outside = Path(tempfile.mkdtemp(prefix="llm-cli-outside-"))
+    try:
+        write(outside)
+        deep = outside / "sub"
+        deep.mkdir()
+        assert (outside / FILENAME).is_file()  # the file really is up there
+        assert project_file.find(deep) is None  # and the tests do not see it
+    finally:
+        shutil.rmtree(outside, ignore_errors=True)
 
 
 # ── Loading it ────────────────────────────────────────────────────
@@ -65,7 +87,7 @@ def test_a_directory_named_like_the_file_is_not_the_file(tmp_path) -> None:
 
 def test_load_returns_the_text_and_where_it_came_from(tmp_path) -> None:
     path = write(tmp_path, "  Be brief.\n\n")
-    loaded = load(tmp_path)
+    loaded = project_file.load(tmp_path)
 
     assert loaded is not None
     assert loaded.path == path
@@ -73,13 +95,13 @@ def test_load_returns_the_text_and_where_it_came_from(tmp_path) -> None:
 
 
 def test_load_without_a_file_is_none(tmp_path) -> None:
-    assert load(tmp_path) is None
+    assert project_file.load(tmp_path) is None
 
 
 def test_an_empty_file_states_nothing_so_it_loads_as_none(tmp_path) -> None:
     """A file that is only whitespace adds no system message to the conversation."""
     write(tmp_path, "\n  \n")
-    assert load(tmp_path) is None
+    assert project_file.load(tmp_path) is None
 
 
 def test_a_file_too_large_to_send_is_cut_at_a_line_boundary(tmp_path, capsys) -> None:
@@ -87,7 +109,7 @@ def test_a_file_too_large_to_send_is_cut_at_a_line_boundary(tmp_path, capsys) ->
     line = "x" * 99 + "\n"
     write(tmp_path, line * (MAX_CHARS // 100 + 10))
 
-    loaded = load(tmp_path)
+    loaded = project_file.load(tmp_path)
 
     assert loaded is not None
     assert len(loaded.text) <= MAX_CHARS
@@ -101,7 +123,7 @@ def test_an_unreadable_file_is_reported_and_ignored(tmp_path, capsys) -> None:
     path.write_text("instructions\n", encoding="utf-8")
 
     with patch.object(Path, "read_text", side_effect=PermissionError("denied")):
-        assert load(tmp_path) is None
+        assert project_file.load(tmp_path) is None
 
     assert "denied" in capsys.readouterr().out
 
@@ -109,7 +131,7 @@ def test_an_unreadable_file_is_reported_and_ignored(tmp_path, capsys) -> None:
 def test_load_defaults_to_the_current_directory(tmp_path, monkeypatch) -> None:
     write(tmp_path)
     monkeypatch.chdir(tmp_path)
-    loaded = load()
+    loaded = project_file.load()
 
     assert loaded is not None
     assert loaded.path == tmp_path / FILENAME

@@ -6,10 +6,12 @@ transport fails loudly instead of hitting a real provider.
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from llm_cli_py import project_file
 from llm_cli_py.models import LlmResponse, ToolCall
 from llm_cli_py.providers.llm_api import LlmApiClient
 from llm_cli_py.session.session import ActiveSession, SessionContext
@@ -59,6 +61,28 @@ def register(registry: ToolRegistry, name: str, func: ToolFunc | None = None) ->
 def tool_then_text(tool: ToolCall, text: str = "Done") -> list[LlmResponse]:
     """Scripted turns: the model asks for ``tool``, then answers with ``text``."""
     return [LlmResponse(text=None, tool_calls=[tool]), LlmResponse(text=text)]
+
+
+@pytest.fixture(autouse=True)
+def _ignore_project_files_outside_pytest(tmp_path_factory, monkeypatch) -> None:
+    """Make ``LLM_CLI.md`` above pytest's temp tree invisible to the tests.
+
+    ``project_file.find`` walks up to the filesystem root, which is what the CLI
+    should do -- but it also means a file left in ``/tmp`` by hand (a scratch
+    ``LLM_CLI.md``, or one a wrapper copied there) is found by every test that
+    runs from ``tmp_path`` and expects to find nothing. Nothing above the temp
+    tree belongs to the test, so a hit up there is reported as no hit: the walk
+    itself is left alone, and only its answer is filtered.
+    """
+    base = tmp_path_factory.getbasetemp()
+    real_find = project_file.find
+
+    def find_under_pytest(start: Path) -> Path | None:
+        found = real_find(start)
+        # Nearest-first, so a hit outside the tree means nothing inside matched.
+        return found if found is not None and base in found.parents else None
+
+    monkeypatch.setattr(project_file, "find", find_under_pytest)
 
 
 @pytest.fixture
