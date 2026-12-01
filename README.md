@@ -55,10 +55,17 @@ python -m pip install -e .
 Or, without activating anything:
 
 ```bash
-make install        # pip install -e . into the current environment
+make install        # install into the current environment
 make install-dev    # the same, plus the dev tools (pytest, ruff, mypy)
 pipx install -e .   # global, independent of .venv
 ```
+
+`make install-dev` uses `uv pip` when `uv` is on `PATH` and `python -m pip`
+otherwise; both install exactly the same requirements. Pass `INSTALLER=pip` or
+`INSTALLER=uv` to choose explicitly. The dev tools are pinned to a narrow range
+on purpose: an open-ended `ruff>=0.5` left pip 129 releases to consider, and a
+pip without PEP 658 metadata has to download a candidate before it can reject
+it — which is how `make install-dev` ends up pulling every ruff ever published.
 
 `make install` does not create a virtual environment: activate one first (as
 above) or let `pipx` own it. `make clean` deletes `$(VENV)` (`.venv` by

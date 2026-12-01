@@ -4,6 +4,15 @@
 
 PYTHON      ?= python3
 VENV        ?= .venv
+# `make install-dev` used to crawl. The dev extra said `ruff>=0.5`, which left
+# pip 129 releases to consider, and on a pip old enough to lack PEP 658 metadata
+# every candidate had to be fetched -- a ~10 MB wheel each -- before the resolver
+# could reject it. The ranges are pinned now, and uv is used when it is around:
+# it resolves the same requirements in a fraction of a second. `INSTALLER=pip`
+# puts pip back without changing what gets installed.
+UV          ?= uv
+INSTALLER   ?= $(shell command -v $(UV) >/dev/null 2>&1 && echo uv || echo pip)
+PIP          = $(if $(filter uv,$(INSTALLER)),$(UV) pip install --python $(PYTHON),$(PYTHON) -m pip install)
 
 PROJECT_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 
@@ -29,10 +38,10 @@ test:   ## Run pytest
 	$(PYTHON) -m pytest -v
 
 install:  ## Install into the current environment (no venv is created)
-	$(PYTHON) -m pip install -e "$(PROJECT_DIR)"
+	$(PIP) -e "$(PROJECT_DIR)"
 
 install-dev:  ## Same, plus the dev tools (pytest, ruff, mypy)
-	$(PYTHON) -m pip install -e "$(PROJECT_DIR)[dev]"
+	$(PIP) -e "$(PROJECT_DIR)[dev]"
 
 check-all:  ## Run format, check, typecheck and test in that order
 	$(MAKE) format check typecheck test
