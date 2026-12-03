@@ -47,32 +47,57 @@ Requires **Python 3.11 or newer** (tested on 3.11, 3.12 and 3.13).
 ## Install
 
 ```bash
+make install        # CLI only, into ./.venv (created if missing)
+make install-dev    # the same, plus the dev tools (pytest, ruff, mypy)
+```
+
+`make install` creates `./.venv` when it is missing and installs into **that
+environment and no other**. Every target addresses the interpreter by absolute
+path (`./.venv/bin/python`), so nothing has to be activated first, and a
+different virtual environment that happens to be active — a shared one in your
+home directory, say — is reported and then ignored:
+
+```
+note: VIRTUAL_ENV=/home/you/.venv is set and ignored; using /home/you/llm-cli-py/.venv
+```
+
+It is an editable install (`-e`), so edits under `src/` take effect
+immediately; `make clean-all` removes `./.venv` and that is all it takes to undo
+it. `make clean` keeps the environment and only removes caches and build output.
+
+`make install-dev` uses `uv pip` (with `uv venv --seed`) when `uv` is on `PATH`
+and `python -m pip` (with `python -m venv`) otherwise; both install exactly the
+same requirements. Pass `INSTALLER=pip` or `INSTALLER=uv` to choose explicitly.
+The dev tools are pinned to a narrow range on purpose: an open-ended `ruff>=0.5`
+left pip 129 releases to consider, and a pip without PEP 658 metadata has to
+download a candidate before it can reject it — which is how `make install-dev`
+ends up pulling every ruff ever published.
+
+If you have one already, the plain route works too:
+
+```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
 ```
 
-Or, without activating anything:
+### For a command you keep
+
+`./.venv` belongs to the source tree, so it goes away with the tree. A CLI you
+want on `PATH` from any directory is better owned by something that keeps one
+environment per tool:
 
 ```bash
-make install        # install into the current environment
-make install-dev    # the same, plus the dev tools (pytest, ruff, mypy)
-pipx install -e .   # global, independent of .venv
+pipx install -e .            # or: uv tool install -e .
+llm-cli-py -m gpt-4o         # editable, survives `make clean-all`
 ```
-
-`make install-dev` uses `uv pip` when `uv` is on `PATH` and `python -m pip`
-otherwise; both install exactly the same requirements. Pass `INSTALLER=pip` or
-`INSTALLER=uv` to choose explicitly. The dev tools are pinned to a narrow range
-on purpose: an open-ended `ruff>=0.5` left pip 129 releases to consider, and a
-pip without PEP 658 metadata has to download a candidate before it can reject
-it — which is how `make install-dev` ends up pulling every ruff ever published.
-
-`make install` does not create a virtual environment: activate one first (as
-above) or let `pipx` own it. `make clean` deletes `$(VENV)` (`.venv` by
-default).
 
 On Debian/Ubuntu, `python3 -m venv` needs the `python3-venv` package
 (`sudo apt install python3-venv`).
+
+The Makefile runs its recipes with `bash` (`SHELL := bash`, `-eu -o pipefail`,
+`.ONESHELL`), so on Windows use it from Git Bash or WSL; `python -m pip install
+-e .` works from `cmd`/PowerShell exactly as before.
 
 ### Two ways to start it
 
@@ -613,15 +638,22 @@ silently ignores the rest, so the command would not do what the code says.
 ## Development
 
 ```bash
-make install-dev   # pip install -e ".[dev]" (no venv is created)
+make install-dev   # install ./src editable + dev tools into ./.venv
 make test          # pytest -v
 make check         # ruff check
 make format        # ruff format
-make typecheck     # mypy
+make typecheck     # mypy src
 make check-all     # format + check + typecheck + test
-make clean         # remove caches, build artifacts and .venv
-make clean-all     # alias of clean
+make venv          # create ./.venv without installing anything
+make clean         # remove caches, build artifacts and egg-info (keeps .venv)
+make clean-all     # the same, and ./.venv too
 ```
+
+Every target runs from `./.venv` and creates it when it is missing, so nothing
+needs activating. `make check` on an environment without the dev tools says so
+instead of failing with a traceback (`ruff is not installed in .venv -- run
+'make install-dev' first.`). The Makefile is `bash` with `-eu -o pipefail` and
+`.ONESHELL`, so a failing line stops the target.
 
 Run `make help` for the same list with one-line descriptions. The runtime
 dependencies are `requests`, `prompt_toolkit` and `rich` (declared in
