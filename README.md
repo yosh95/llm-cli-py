@@ -36,6 +36,11 @@ Requires **Python 3.11 or newer** (tested on 3.11, 3.12 and 3.13).
   with `execute_python` (the schema requires it, and the tool refuses a call
   without one), and it is printed right after the code, so the transcript says
   why the script was run and not just what it was
+- **`--no-thinking`** — for a model that reasons before it answers, ask it not
+  to: the request carries `reasoning_effort: "none"`, which is how an
+  OpenAI-compatible endpoint is told to skip the thinking (Ollama reads it as
+  `think: false`). Off by default, so a model that thinks is left alone unless
+  you say otherwise
 - **`/raw`** — type it at the prompt to print the whole conversation as plain
   Markdown instead of the rendered transcript, so the answer can be copied out
   of the terminal with its Markdown intact
@@ -125,6 +130,7 @@ export LLM_CLI_MODEL="gpt-4o"                        # optional, or use -m
 llm-cli-py -m gpt-4o "What is the capital of France?"   # answer, then keep prompting
 llm-cli-py -m gpt-4o -s "Summarize this:" -s "$(cat README.md)"
 llm-cli-py -m gpt-4o                                   # interactive
+llm-cli-py -m qwen3 --no-thinking "Summarize this"     # skip the model's reasoning
 
 python -m llm_cli_py -m gpt-4o "What is the capital of France?"   # identical
 ```
@@ -149,6 +155,37 @@ The prompt is not the only thing the request carries: when the directory has an
 `LLM_CLI.md`, its text is the conversation's system message and goes ahead of
 this prompt (see [Project Instructions](#project-instructions-llm_climd)).
 `-s` itself stays a pure text channel either way.
+
+### `--no-thinking`: asking the model not to reason
+
+Some models think before they answer, and that reasoning is what makes a turn
+slow. `--no-thinking` asks for none of it: every request of the run carries
+`reasoning_effort: "none"`, so the model answers directly.
+
+```bash
+llm-cli-py -m qwen3 --no-thinking "What is 17*23?"
+```
+
+It is one field in the request body, nothing else changes -- the prompt is
+sent verbatim, the tools are offered as usual, and the answer is the model's
+own. Off by default: without the flag no `reasoning_effort` is sent at all, and
+a thinking model thinks exactly as it otherwise would.
+
+Why that field, and not the `think` of the model's own API:
+
+- `reasoning_effort` is the OpenAI field for this, and `"none"` is its value
+  for "do not think". Any endpoint that knows the field reads it the same way.
+- Ollama's OpenAI-compatible endpoint is one of them: it maps
+  `reasoning_effort: "none"` onto `think: false`. Its own `think` field is
+  ignored on `/v1/chat/completions` — sending `think: false` there leaves the
+  model thinking — which is why the CLI sends the OpenAI spelling.
+- A provider that does not know the field is expected to ignore it, the way it
+  ignores any field it has no use for. A model that cannot switch thinking off
+  at all answers as it always did.
+
+The transcript does not change: a model's reasoning was never shown or
+recorded here (only its answer and its tool calls are), so skipping it is not
+visible in what is printed or in the log.
 
 There is no stdin piping: input is read from the terminal by `prompt_toolkit` (a
 pipe is not a source of turns), and every line you type at the `> ` prompt is

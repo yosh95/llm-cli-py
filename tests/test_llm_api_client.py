@@ -47,6 +47,36 @@ def test_without_instructions_the_conversation_starts_empty() -> None:
     assert first.text == "ok"
 
 
+def test_thinking_is_left_to_the_model_by_default() -> None:
+    """Nothing is sent that would turn thinking off unless it was asked for."""
+    client = make_client()
+
+    with patch("llm_cli_py.providers.llm_api.post_json", return_value=completion("ok")) as post:
+        client.send("hello", [])
+
+    assert "reasoning_effort" not in post.call_args.args[1]
+
+
+def test_no_thinking_asks_for_no_reasoning_in_every_request() -> None:
+    """The flag is one body field, sent with each request of the run.
+
+    ``reasoning_effort`` is the OpenAI field for this and ``"none"`` is its "do
+    not think" value: Ollama's OpenAI-compatible endpoint reads it as
+    ``think: false``. It rides along beside the model and messages, so a second
+    turn asks for the same thing the first one did.
+    """
+    client = make_client(no_thinking=True)
+
+    with patch("llm_cli_py.providers.llm_api.post_json", return_value=completion("ok")) as post:
+        client.send("hello", [])
+        client.send("again", [])
+
+    assert [c.args[1]["reasoning_effort"] for c in post.call_args_list] == ["none", "none"]
+    # Still an ordinary request otherwise: the model is named, tools offered.
+    assert post.call_args.args[1]["model"] == "m"
+    assert client.state.conversation[-1].content == "ok"
+
+
 def test_the_answer_is_recorded_in_the_conversation() -> None:
     client = make_client()
     with patch("llm_cli_py.providers.llm_api.post_json", return_value=completion("Hi there")):

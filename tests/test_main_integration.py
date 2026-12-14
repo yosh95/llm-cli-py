@@ -44,6 +44,7 @@ def test_execute_python_is_the_only_registered_tool() -> None:
         (["-m", "gpt-4o"], {"model": "gpt-4o"}),
         (["--api-url", "https://x/v1"], {"api_url": "https://x/v1"}),
         (["--api-key", "sk-1"], {"api_key": "sk-1"}),
+        (["--no-thinking"], {"no_thinking": True}),
         (["-s", "a", "-s", "b"], {"sources": ["a", "b"]}),
         (["What is 2+2?"], {"prompt": ["What is 2+2?"]}),
     ],
@@ -139,6 +140,33 @@ def test_main_without_llm_cli_md_starts_the_conversation_empty(tmp_path, monkeyp
     main_module.main()
 
     assert seen == []
+
+
+def test_no_thinking_reaches_the_request_from_the_command_line(tmp_path, monkeypatch) -> None:
+    """``--no-thinking`` is a client setting, so the flag has to be wired to it.
+
+    Checked where it matters: the body of the request the run sends, not just
+    the value the parser read.
+    """
+    from unittest.mock import patch
+
+    from llm_cli_py import main as main_module
+    from tests.conftest import completion
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LLM_CLI_API_URL", "https://api.example.invalid/v1")
+    monkeypatch.setattr("sys.argv", ["llm-cli-py", "-m", "gpt-4o", "--no-thinking"])
+
+    captured: list = []
+    monkeypatch.setattr(main_module, "run_interactive", lambda session, *_a, **_k: captured.append(session))
+    monkeypatch.setattr(main_module, "_prompt_session_or_none", lambda: None)
+
+    main_module.main()
+
+    with patch("llm_cli_py.providers.llm_api.post_json", return_value=completion("ok")) as post:
+        captured[0].client.send("hello", [])
+
+    assert post.call_args.args[1]["reasoning_effort"] == "none"
 
 
 def test_read_prompt_adds_no_newline_after_ctrl_c(capsys) -> None:

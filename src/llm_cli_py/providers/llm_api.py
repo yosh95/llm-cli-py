@@ -11,6 +11,15 @@ from ..models import LlmResponse, Message, Role, ToolCall, ToolCallPayload, Tool
 from ..utils.clock import Timer
 from ..utils.http import post_json
 
+NO_THINKING_EFFORT = "none"
+"""What ``--no-thinking`` puts in ``reasoning_effort``: think as little as possible.
+
+``"none"`` is the value Ollama's OpenAI-compatible endpoint reads as
+``think: false``; on a model that cannot switch thinking off at all it is
+expected to fall back to the lowest level the model does support, which is the
+closest thing to what was asked for.
+"""
+
 
 class LlmApiClient(LlmClient):
     """Client for an OpenAI-compatible ``/chat/completions`` endpoint.
@@ -32,13 +41,23 @@ class LlmApiClient(LlmClient):
         api_key: str | None = None,
         *,
         instructions: str = "",
+        no_thinking: bool = False,
         timer_factory: Callable[[], Timer] = Timer,
     ) -> None:
+        """Initialize the client for one endpoint.
+
+        ``no_thinking`` is the ``--no-thinking`` flag: it puts a value in the
+        request body that asks a reasoning model not to think before it answers
+        (see :meth:`_build_request`). It is a request-body setting, so it lives
+        here rather than in the base class, which knows nothing about the wire
+        format.
+        """
         super().__init__(model, instructions=instructions, timer_factory=timer_factory)
         # The one endpoint this client talks to is fixed at construction, so the
         # base URL is never needed again (and a trailing "/" is harmless).
         self._endpoint = api_url.rstrip("/") + "/chat/completions"
         self._api_key = api_key or ""
+        self._no_thinking = no_thinking
 
     def _build_messages(self) -> list[dict[str, object]]:
         """Build the messages array for the API request.
@@ -81,6 +100,16 @@ class LlmApiClient(LlmClient):
             "model": self._state.model,
             "messages": messages,
         }
+
+        if self._no_thinking:
+            # ``reasoning_effort`` is the OpenAI field for this, and "none" is
+            # its value for "do not think": Ollama's OpenAI-compatible endpoint
+            # maps it onto ``think: false`` (the ``think`` field itself is
+            # Ollama's own and is ignored on ``/v1/chat/completions``), and
+            # providers that know the field read the same value the same way.
+            # A provider that does not know it is expected to ignore it, exactly
+            # as it would any other field it has no use for.
+            body["reasoning_effort"] = NO_THINKING_EFFORT
 
         if tool_schemas:
             body["tools"] = [

@@ -21,13 +21,26 @@ from llm_cli_py.tools.types import ExecResult
 TEST_URL = "https://api.example.invalid/v1"
 
 
-def make_client(model: str = "m", api_key: str = "k", instructions: str = "") -> LlmApiClient:
+def make_client(
+    model: str = "m",
+    api_key: str = "k",
+    instructions: str = "",
+    *,
+    no_thinking: bool = False,
+) -> LlmApiClient:
     """Build a client against a fake URL (nothing is sent until ``send``).
 
     ``instructions`` stands in for what ``LLM_CLI.md`` supplied: empty (the
-    default) is a client with no system message.
+    default) is a client with no system message. ``no_thinking`` is what the
+    ``--no-thinking`` flag turns on.
     """
-    return LlmApiClient(model=model, api_url=TEST_URL, api_key=api_key, instructions=instructions)
+    return LlmApiClient(
+        model=model,
+        api_url=TEST_URL,
+        api_key=api_key,
+        instructions=instructions,
+        no_thinking=no_thinking,
+    )
 
 
 def completion(text: str | None = None, tool_calls: list[dict] | None = None) -> dict:

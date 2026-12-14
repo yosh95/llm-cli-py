@@ -80,6 +80,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--api-key",
         help=f"API key. Overrides {ENV_API_KEY} env var.",
     )
+    parser.add_argument(
+        "--no-thinking",
+        action="store_true",
+        dest="no_thinking",
+        help=(
+            "Ask the model not to think before answering: sends "
+            'reasoning_effort="none" with every request. For models that reason '
+            "by default, which is the slow part of a turn."
+        ),
+    )
     return parser
 
 
@@ -219,6 +229,7 @@ def main() -> None:
         api_url=api_url,
         api_key=api_key,
         instructions=instructions.text if instructions is not None else "",
+        no_thinking=args.no_thinking,
         timer_factory=clock.timer,
     )
     ctx = SessionContext(
