@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from llm_cli_py.tools.python_exec import (
+    DEFAULT_MAX_OUTPUT_CHARS,
     PYTHON_TOOL_DESCRIPTION,
     PYTHON_TOOL_SCHEMA,
     _check_shell_true_with_list,
@@ -117,17 +118,78 @@ print("started", flush=True)
     assert elapsed < 3.0, f"the call waited {elapsed:.1f}s on a detached process's output"
 
 
-def test_a_large_output_comes_back_whole() -> None:
-    """Reading the output back from a file must not lose or cut anything.
+def test_a_large_output_is_cut_and_the_whole_of_it_kept_in_a_file() -> None:
+    """Output past the cap comes back as head + marker + tail, with the rest in a file.
 
-    The file is written while the child runs and read once it has exited, so a
-    large result is a check on that round trip rather than on a buffer size.
+    The round trip is still checked -- the kept file holds every one of the
+    five megabytes -- but what the *model* is sent is bounded, so one talkative
+    print() cannot overflow the context and end the session.
     """
     result = execute_python("print('x' * 5_000_000)", explanation="Print five megabytes.")
 
     assert isinstance(result, ExecResult)
     assert result.exit_code == 0
-    assert len(result.stdout) == 5_000_001
+    assert result.stdout_file is not None
+    assert len(result.stdout) < DEFAULT_MAX_OUTPUT_CHARS + 1000
+    assert result.stdout.startswith("x" * 100)  # the beginning is there
+    assert result.stdout.endswith("x" * 100 + "\n")  # so is the end
+    # The marker says how much was omitted and names the file the rest is in.
+    assert "5,000,001 characters" in result.stdout
+    assert "omitted" in result.stdout
+    assert result.stdout_file in result.stdout
+    # Nothing was lost: the file holds all 5,000,001 characters.
+    kept = Path(result.stdout_file).read_text(encoding="utf-8")
+    assert len(kept) == 5_000_001
+
+
+def test_output_within_the_cap_comes_back_whole_and_untouched() -> None:
+    """Under the cap there is no file and no marker: the result is what the code printed."""
+    result = execute_python("print('x' * 5000)", explanation="Print five thousand characters.")
+
+    assert isinstance(result, ExecResult)
+    assert result.stdout == "x" * 5000 + "\n"
+    assert result.stdout_file is None
+
+
+def test_the_env_var_sets_the_cap_and_zero_turns_it_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``LLM_CLI_TOOL_OUTPUT_CHARS`` bounds a stream; ``0`` means no cap at all."""
+    monkeypatch.setenv("LLM_CLI_TOOL_OUTPUT_CHARS", "2000")
+    cut = execute_python("print('x' * 10000)", explanation="Print ten thousand characters.")
+    assert isinstance(cut, ExecResult)
+    assert cut.stdout_file is not None
+    assert len(cut.stdout) < 2000 + 1000
+
+    monkeypatch.setenv("LLM_CLI_TOOL_OUTPUT_CHARS", "0")
+    whole = execute_python("print('x' * 10000)", explanation="Print ten thousand characters.")
+    assert isinstance(whole, ExecResult)
+    assert len(whole.stdout) == 10001
+    assert whole.stdout_file is None
+
+
+def test_a_capped_result_tells_the_model_the_path_only_when_it_is_cut() -> None:
+    """The JSON the model receives names the kept file when (and only when) there is one."""
+    cut = execute_python("print('x' * 5_000_000)", explanation="Print five megabytes.")
+    assert isinstance(cut, ExecResult)
+    payload = cut.to_dict()
+    assert payload["stdout_file"] == cut.stdout_file
+
+    fits = execute_python("print('x' * 10)", explanation="Print ten characters.")
+    assert isinstance(fits, ExecResult)
+    assert "stdout_file" not in fits.to_dict()
+
+
+def test_a_long_stderr_keeps_its_end_where_the_error_is() -> None:
+    """A traceback is read from the bottom: the tail of stderr is kept, not the head."""
+    result = execute_python(
+        "import sys\nsys.stderr.write('noise\\n' * 100000)\nraise ValueError('the reason')",
+        explanation="Fail after a great deal of noise on stderr.",
+    )
+
+    assert isinstance(result, ExecResult)
+    assert result.exit_code == 1
+    assert result.stderr_file is not None
+    assert "ValueError: the reason" in result.stderr
+    assert len(Path(result.stderr_file).read_text(encoding="utf-8")) > 500000
 
 
 def test_the_description_states_there_is_no_timeout_and_mentions_detaching() -> None:
@@ -150,6 +212,13 @@ def test_the_schema_requires_an_explanation_as_well_as_the_code() -> None:
     assert isinstance(properties, dict)
     assert set(properties) == {"code", "explanation"}
     assert PYTHON_TOOL_SCHEMA["required"] == ["code", "explanation"]
+
+
+def test_the_description_states_the_output_cap_and_the_kept_file() -> None:
+    """What the model is told has to match what the call does: the cap and the file."""
+    assert f"{DEFAULT_MAX_OUTPUT_CHARS:,}" in PYTHON_TOOL_DESCRIPTION
+    assert "output limit" in PYTHON_TOOL_DESCRIPTION
+    assert "omitted" in PYTHON_TOOL_DESCRIPTION
 
 
 def test_the_description_tells_the_model_the_explanation_is_shown() -> None:
@@ -189,6 +258,12 @@ def test_a_call_that_omits_the_explanation_is_refused_too() -> None:
 
 def test_tool_result_types_serialise() -> None:
     assert ExecResult(stdout="hello").to_dict() == {"stdout": "hello", "stderr": "", "exit_code": 0}
+    assert ExecResult(stdout="x", stdout_file="/tmp/o.txt").to_dict() == {
+        "stdout": "x",
+        "stderr": "",
+        "exit_code": 0,
+        "stdout_file": "/tmp/o.txt",
+    }
     assert ToolError(error="boom").to_dict() == {"error": "boom"}
 
 

@@ -1,14 +1,19 @@
 """Python execution tool - runs Python code in a subprocess."""
 
 import ast
+import atexit
+import codecs
 import contextlib
+import itertools
 import os
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+from collections import deque
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
@@ -26,6 +31,37 @@ to. The tool code should run with the same interpreter as the CLI itself, so
 only falls back to ``python3`` if the CLI process has no usable interpreter
 (e.g. under some embedded/frozen builds).
 """
+
+ENV_MAX_OUTPUT_CHARS = "LLM_CLI_TOOL_OUTPUT_CHARS"
+"""Environment variable capping how much of a stream is returned to the model.
+
+Read at call time, like everything else here: a session that sets it takes
+effect on its next call. The value is a number of characters per stream
+(stdout and stderr each) and ``0`` means no limit at all.
+"""
+
+DEFAULT_MAX_OUTPUT_CHARS = 10_000
+"""How many characters of each stream come back with a tool result.
+
+The run itself has no time limit, but its *output* has one, and for a reason
+that does not apply to a run that takes long: a run that takes long is watched
+(the status line ticks, Ctrl+C ends it), while an output that is too long for
+the model's context fails at the API, and the failure is not the end of the
+turn only -- the tool result is already part of the conversation, so every
+later request of the session carries the same oversized message and fails the
+same way. The cap is what keeps one talkative print() from ending the session.
+
+What is cut is not thrown away: the whole of it is kept in a file whose path
+the result names (see :func:`_read_back`), so the model can read the rest in
+a later call, exactly as it would have read the output itself.
+"""
+
+_READ_CHUNK_BYTES = 1 << 16
+"""How much of a stream is read at a time when it is read back, in bytes."""
+
+_SCRATCH_PREFIX = "llm-cli-py-tools-"
+"""Prefix of the directory outputs that did not fit are kept in."""
+
 
 _CHILD_ENCODING = "utf-8"
 """Encoding the child's output is read and decoded with.
@@ -202,14 +238,179 @@ def _collect() -> Iterator[tuple[BinaryIO, BinaryIO]]:
         yield out_file, err_file
 
 
-def _read_back(stream: BinaryIO) -> str:
-    """Return everything written to ``stream``, decoded for a tool result.
+@dataclass(frozen=True)
+class _CappedStream:
+    """What one of the child's streams contributes to a tool result.
+
+    Attributes:
+        text: The text returned to the model -- the whole of it, or the head
+            and tail around a marker naming the file the rest is kept in.
+        total_chars: How much the child actually wrote, in characters.
+        path: The file holding the whole stream when it was too long, else
+            ``None``. The path is also named in the marker inside ``text``, so
+            the model can read the rest in a later call.
+    """
+
+    text: str
+    total_chars: int
+    path: Path | None = None
+
+
+_scratch_dir: Path | None = None
+"""Directory this process' over-long outputs are kept in, created on demand.
+
+Made once per process rather than per call, and removed at interpreter exit:
+the whole point of keeping the output is that a *later* call can read it, so
+it has to outlive the call that produced it -- and to end with the CLI that
+produced it rather than accumulate in the temp directory forever.
+"""
+
+_kept_count = itertools.count(1)
+"""Numbers the kept files so two truncated outputs never share a name."""
+
+
+def _scratch_directory() -> Path:
+    """Return the directory kept outputs go in, creating it on first use."""
+    global _scratch_dir
+    if _scratch_dir is None:
+        _scratch_dir = Path(tempfile.mkdtemp(prefix=_SCRATCH_PREFIX))
+        atexit.register(shutil.rmtree, _scratch_dir, True)
+    return _scratch_dir
+
+
+def _decoded_chunks(stream: BinaryIO) -> Iterator[str]:
+    """Yield the decoded text of ``stream`` in chunks, reading from the start.
+
+    Decoded incrementally, so a multi-byte character split across two reads
+    comes back whole, and undecodable bytes are replaced rather than raised
+    (see ``_CHILD_ERRORS``).
+    """
+    stream.seek(0)
+    decoder = codecs.getincrementaldecoder(_CHILD_ENCODING)(_CHILD_ERRORS)
+    while chunk := stream.read(_READ_CHUNK_BYTES):
+        piece = decoder.decode(chunk)
+        if piece:
+            yield piece
+    rest = decoder.decode(b"", final=True)
+    if rest:
+        yield rest
+
+
+def _remember_tail(tail: deque[str], tail_len: int, piece: str, budget: int) -> int:
+    """Append ``piece`` to ``tail`` and drop what falls before its last ``budget`` characters.
+
+    ``tail`` holds the end of a long stream in as many pieces as it arrived in,
+    which is what keeps a gigabyte of output from having to fit in memory;
+    only the last ``budget`` characters are ever kept. Returns the new length.
+    """
+    if budget <= 0:
+        return 0
+    tail.append(piece)
+    tail_len += len(piece)
+    while tail and tail_len - len(tail[0]) >= budget:
+        tail_len -= len(tail.popleft())
+    excess = tail_len - budget
+    if excess > 0:
+        first = tail.popleft()
+        tail.appendleft(first[excess:])
+        tail_len -= excess
+    return tail_len
+
+
+def _keep_full_output(stream: BinaryIO, label: str) -> Path:
+    """Copy the whole of ``stream`` into a file that outlives the call, return its path."""
+    path = _scratch_directory() / f"{label}-{next(_kept_count)}.txt"
+    stream.seek(0)
+    with path.open("wb") as dst:
+        shutil.copyfileobj(stream, dst, _READ_CHUNK_BYTES)
+    return path
+
+
+def _truncation_marker(path: Path, total: int, head: int, tail: int) -> str:
+    """Describe what was cut, and how to read it, in the middle of a shortened stream.
+
+    The numbers are spelled out because the model cannot see how long the
+    stream was any other way, and the path comes with the expression to read
+    the rest -- an instruction it can follow without a lookup in the docs.
+    """
+    omitted = total - head - tail
+    return (
+        f"\n... [{omitted:,} of {total:,} characters omitted here: showing the first "
+        f"{head:,} and the last {tail:,}.\n"
+        f"     The whole output is in {path} -- read more with "
+        f"open({str(path)!r}, encoding='utf-8', errors='replace').read()[{head}:] "
+        f"or search the file for what you need.] ...\n"
+    )
+
+
+def _read_back(stream: BinaryIO, max_chars: int, label: str) -> _CappedStream:
+    """Return the child's output, capped at ``max_chars`` characters per stream.
 
     Called once the child has exited (see ``_collect``), so the end of the file
     is the end of what the code printed.
+
+    A stream that fits in ``max_chars`` is returned whole, exactly as written.
+    A longer one comes back as its beginning and its end around a marker
+    that says how much was omitted and where the whole of it was kept -- see
+    :func:`_keep_full_output`. The marker is a few hundred characters on top of
+    the cap; what it says is worth more than the characters it costs. The head
+    is what the code printed first (what it was working on); the tail is what it
+    ended with, which is where the error is when the code failed. Nothing is
+    lost: the model can read the rest from the file in a later call, so the cap
+    costs one extra call when it matters and nothing when it does not.
+
+    ``max_chars <= 0`` means no cap at all -- the one setting for a user who
+    wants the output to reach the model however long it is.
+
+    Args:
+        stream: The file the child wrote this stream to.
+        max_chars: The most characters to return for this stream (0 = no cap).
+        label: ``"stdout"`` or ``"stderr"``, used to name the kept file.
     """
-    stream.seek(0)
-    return stream.read().decode(_CHILD_ENCODING, _CHILD_ERRORS)
+    if max_chars <= 0:
+        text = "".join(_decoded_chunks(stream))
+        return _CappedStream(text=text, total_chars=len(text))
+
+    # stdout keeps more of its head (what the code was working on); stderr
+    # keeps more of its tail, where a traceback's reason is (3:2 versus 1:4).
+    head_budget = max_chars * 3 // 5 if label == "stdout" else max_chars // 5
+    tail_budget = max_chars - head_budget
+    head_parts: list[str] = []
+    head_len = 0
+    tail: deque[str] = deque()
+    tail_len = 0
+    total = 0
+    truncated = False
+
+    for piece in _decoded_chunks(stream):
+        total += len(piece)
+        if truncated:
+            tail_len = _remember_tail(tail, tail_len, piece, tail_budget)
+            continue
+        head_parts.append(piece)
+        head_len += len(piece)
+        if head_len <= max_chars:
+            continue
+        # Over the cap: this is the last time the whole text is in one piece.
+        truncated = True
+        joined = "".join(head_parts)
+        head_parts = [joined[:head_budget]]
+        head_len = head_budget
+        tail_len = _remember_tail(tail, tail_len, joined[head_budget:], tail_budget)
+
+    if not truncated:
+        text = "".join(head_parts)
+        return _CappedStream(text=text, total_chars=total)
+
+    head_text = "".join(head_parts)
+    tail_text = "".join(tail)
+    path = _keep_full_output(stream, label)
+    marker = _truncation_marker(path, total, len(head_text), len(tail_text))
+    return _CappedStream(
+        text=head_text + marker + tail_text,
+        total_chars=total,
+        path=path,
+    )
 
 
 def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
@@ -228,6 +429,24 @@ def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
     for target, kill in ((pgid, os.killpg), (proc.pid, os.kill)):
         with contextlib.suppress(OSError):
             kill(target, signal.SIGKILL)
+
+
+def _max_output_chars() -> int:
+    """Return how many characters of each stream may come back with a result.
+
+    ``LLM_CLI_TOOL_OUTPUT_CHARS`` overrides :data:`DEFAULT_MAX_OUTPUT_CHARS`;
+    ``0`` (or a negative number) turns the cap off. A value that is not a whole
+    number is ignored in favour of the default -- a typo must not be what makes
+    the cap disappear or refuse every call.
+    """
+    raw = os.environ.get(ENV_MAX_OUTPUT_CHARS, "").strip()
+    if not raw:
+        return DEFAULT_MAX_OUTPUT_CHARS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_OUTPUT_CHARS
+    return max(0, value)
 
 
 def execute_python(code: str, explanation: str = "") -> ExecResult | ToolError:
@@ -257,6 +476,16 @@ def execute_python(code: str, explanation: str = "") -> ExecResult | ToolError:
     that is not needed right away is better started detached -- and because the
     output is a file rather than a pipe, a process the code detaches does not
     hold the call open waiting for the pipe to close.
+
+    The *output* is capped, unlike the run: at most
+    :data:`DEFAULT_MAX_OUTPUT_CHARS` characters of each stream (or
+    ``LLM_CLI_TOOL_OUTPUT_CHARS``, 0 for no cap) come back in the result. A run
+    that takes long is watched and can be interrupted, but a tool result that is
+    too long for the model's context fails at the API -- and the result is
+    already part of the conversation, so the same oversized message is refused
+    on every later request of the session too. What does not fit is kept whole
+    in a file the result names (see :func:`_read_back`), so the cap costs one
+    extra call to read the rest and loses nothing.
 
     Code that calls ``subprocess`` with ``shell=True`` and an argv list is
     refused before anything runs (see ``_check_shell_true_with_list``), because
@@ -341,9 +570,16 @@ def execute_python(code: str, explanation: str = "") -> ExecResult | ToolError:
                 start_new_session=True,
             )
             proc.wait()
-            stdout = _read_back(out_file)
-            stderr = _read_back(err_file)
-        return ExecResult(stdout=stdout, stderr=stderr, exit_code=proc.returncode)
+            max_chars = _max_output_chars()
+            stdout = _read_back(out_file, max_chars, "stdout")
+            stderr = _read_back(err_file, max_chars, "stderr")
+        return ExecResult(
+            stdout=stdout.text,
+            stderr=stderr.text,
+            exit_code=proc.returncode,
+            stdout_file=str(stdout.path) if stdout.path is not None else None,
+            stderr_file=str(stderr.path) if stderr.path is not None else None,
+        )
     except KeyboardInterrupt:
         # Kill the child and everything it spawned, then let the interrupt
         # continue to the caller (the session loop silently returns to the
@@ -389,7 +625,7 @@ PYTHON_TOOL_SCHEMA: dict[str, object] = {
     "required": ["code", "explanation"],
 }
 
-PYTHON_TOOL_DESCRIPTION = """\
+PYTHON_TOOL_DESCRIPTION = f"""\
 Run Python code in a subprocess and return its stdout and stderr.
 
 This call blocks until the code exits. There is no timeout, and none is needed:
@@ -411,6 +647,16 @@ The call returns with the code that started it; what the detached process does
 next is not this call's to wait for. Give it a file of its own -- output it
 inherits is read until this call returns and not kept after that. Check on it in
 a later call by reading the file.
+
+There is no time limit, but there is an output limit: at most
+{DEFAULT_MAX_OUTPUT_CHARS:,} characters of stdout and {DEFAULT_MAX_OUTPUT_CHARS:,} of stderr
+come back with the result. Longer output is cut to its beginning and its end,
+with a marker saying how much was omitted and the path of a file holding all of
+it -- read the rest from that file in a later call (open(path).read()[N:]), or
+print only what you need (a count, a head, a grep) instead of the whole thing.
+So a big print() does not end the session: the result is part of the
+conversation, and one too long for the context would be sent again on every
+later request.
 
 Every call also carries an "explanation": one sentence, written for the user,
 saying why this code needs to run. It is required, and it is shown in the

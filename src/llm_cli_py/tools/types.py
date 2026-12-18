@@ -27,11 +27,18 @@ class ExecResult:
         stdout: Standard output from the executed code.
         stderr: Standard error from the executed code.
         exit_code: Exit code (0 = success, non-zero = error, -1 = exception).
+        stdout_file: Path holding the *whole* of stdout when it was too long to
+            send back, else ``None``. The text in ``stdout`` then says how much
+            was omitted and names this same path, and the model can read the
+            rest from it in a later call.
+        stderr_file: The same for stderr.
     """
 
     stdout: str = ""
     stderr: str = ""
     exit_code: int = 0
+    stdout_file: str | None = None
+    stderr_file: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -40,11 +47,19 @@ class ExecResult:
 
     def to_dict(self) -> dict[str, object]:
         """Return this result as a JSON-serialisable payload."""
-        return {
+        payload: dict[str, object] = {
             "stdout": self.stdout,
             "stderr": self.stderr,
             "exit_code": self.exit_code,
         }
+        # Only present when an output was too long for the model to be sent
+        # whole: a result the model is meant to read as it stands has no file
+        # to go and read.
+        if self.stdout_file is not None:
+            payload["stdout_file"] = self.stdout_file
+        if self.stderr_file is not None:
+            payload["stderr_file"] = self.stderr_file
+        return payload
 
     def as_display_lines(self) -> list[str]:
         """Return this result as display lines for the terminal."""

@@ -395,6 +395,7 @@ the answer the model wrote. Markup characters in a model's or a tool's own text
 | `LLM_CLI_PROMPT_HISTORY_FILE` | File the prompt history is kept in, so the arrow keys recall earlier turns across runs. Unset (the default) keeps the history in memory for the current run only. |
 | `LLM_CLI_LOG_DIR` | Directory every conversation is logged to, one JSON Lines file per run, tool calls and tool results included. Each run adds its own file, so earlier runs survive a restart (they are never read back into the conversation). Unset (the default) writes no log at all. |
 | `LLM_CLI_PYTHON_EXEC` | Interpreter used by `execute_python` (defaults to the CLI's own interpreter). |
+| `LLM_CLI_TOOL_OUTPUT_CHARS` | Characters of each stream (stdout, stderr) that come back with a tool result; longer output is cut to its head and tail around a marker naming a file holding all of it. Defaults to `10000`; `0` turns the cap off. |
 
 Only paths are configured by env var here: the project instructions are the
 `LLM_CLI.md` file the run finds on disk (see
@@ -638,6 +639,39 @@ so a script that never ends keeps the turn waiting -- the running timer on the
 status line shows it is still working, and Ctrl+C ends it: the child is killed
 together with every process it spawned, and the prompt comes back with nothing
 left running behind it.
+
+The run has no time limit, but its **output is capped**: at most 10,000
+characters of stdout and 10,000 of stderr come back with the result, and
+`LLM_CLI_TOOL_OUTPUT_CHARS` sets that number (`0` turns the cap off). The two
+limits are not the same kind of thing. A run that takes long is watched -- the
+timer ticks, Ctrl+C ends it -- while a tool result too long for the model's
+context fails at the API, and that failure is not the end of the turn alone:
+the result is already part of the conversation, so the same oversized message
+is sent again, and refused again, on **every later request of the session**.
+One `print(open(...).read())` of a big file was enough to end a session.
+
+What does not fit is not thrown away. The result comes back as the beginning
+and the end of the stream around a marker saying how many characters were left
+out and where the whole of it is -- a file that outlives the call (removed when
+the CLI exits), so the model can read the rest in a later call:
+
+```text
+Exit code: 0
+[stdout]
+  ...
+  ... [4,978,000 of 5,000,001 characters omitted here: showing the first 6,000 and the last 4,000.
+       The whole output is in /tmp/llm-cli-py-tools-xxxx/stdout-1.txt -- read more with
+       open('/tmp/llm-cli-py-tools-xxxx/stdout-1.txt', encoding='utf-8', errors='replace').read()[6000:]
+       or search the file for what you need.] ...
+```
+
+The JSON sent to the model carries the same path as `stdout_file` / `stderr_file`
+-- present only when the stream was cut. The head is the beginning of stdout
+(what the code was working on); stderr keeps more of its end, where the
+traceback's reason is. Output that fits comes back whole, with no marker and no
+file. The tool description tells the model the number, the marker and how to
+read the rest, and suggests printing only what it needs -- a count, a head, a
+`grep` -- when the output could be large.
 
 The child is given **no descriptor on the terminal**: its stdin is `/dev/null`,
 and its stdout and stderr go to temporary files that are read back once the child
